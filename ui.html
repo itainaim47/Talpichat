@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>תלפיצ'אט – בדיקת Copilot</title>
+<style>
+  body{font-family:system-ui,Segoe UI,Arial;margin:0;background:#f5f6f8;color:#1b1f24}
+  main{max-width:1100px;margin:0 auto;padding:20px 16px}
+  h1{font-size:22px;margin:0 0 14px}
+  .card{background:#fff;border:1px solid #dde1e6;border-radius:10px;padding:14px;margin-bottom:14px}
+  textarea{width:100%;min-height:120px;box-sizing:border-box;font:inherit;padding:8px;border:1px solid #c7ccd1;border-radius:6px}
+  button,.btn{font:inherit;padding:7px 14px;border-radius:6px;border:1px solid #2b6cb0;background:#2b6cb0;color:#fff;cursor:pointer;text-decoration:none;display:inline-block}
+  button.sec,.btn.sec{background:#fff;color:#2b6cb0}
+  button.danger{background:#fff;color:#b42318;border-color:#b42318}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px}
+  .bar{height:10px;background:#e4e7eb;border-radius:5px;overflow:hidden;flex:1;min-width:160px}
+  .bar>div{height:100%;background:#2f9e5f;width:0;transition:width .3s}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th,td{border-bottom:1px solid #e4e7eb;padding:6px 8px;text-align:right;vertical-align:top}
+  th{background:#f0f2f5;position:sticky;top:0}
+  .pending{color:#8a6d00}.taken{color:#2b6cb0}.done{color:#1f7a47}
+  .ans{max-width:420px;white-space:pre-wrap;max-height:90px;overflow:auto;font-size:13px}
+  .muted{color:#667085;font-size:13px}
+  a{color:#2b6cb0}
+</style>
+</head>
+<body>
+<main>
+  <h1>תלפיצ'אט – שליחת שאלות ל-Copilot</h1>
+
+  <div class="card">
+    <div class="muted">שאלה בכל שורה, או CSV עם כותרות: <code>id, question, expected_file</code> (העמודה האחרונה אופציונלית – שם קובץ/ים מופרדים ב-|, לחישוב פגיעה).</div>
+    <textarea id="q" placeholder="אם אני חולה, מה אני יכול לעשות?&#10;עד מתי צריך לחזור מאפטר?"></textarea>
+    <div class="row">
+      <button onclick="send()">שלח לתור</button>
+      <label class="btn sec">טען קובץ CSV<input type="file" id="f" accept=".csv,.txt" hidden onchange="loadFile(this)"></label>
+      <span id="msg" class="muted"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-top:0">
+      <div class="bar"><div id="prog"></div></div>
+      <b id="count">0/0</b>
+      <span class="muted" id="avg"></span>
+      <div class="muted" id="agents" style="margin-top:4px"></div>
+    </div>
+    <div class="row">
+      <a class="btn sec" href="/api/results.csv">הורד תוצאות (CSV)</a>
+      <button class="sec" onclick="post('/api/requeue')">החזר תקועות לתור</button>
+      <button class="danger" onclick="if(confirm('למחוק את כל התור והתוצאות?'))post('/api/clear')">נקה הכול</button>
+    </div>
+  </div>
+
+  <div class="card" style="overflow:auto">
+    <table>
+      <thead><tr><th>#</th><th>שאלה</th><th>מצב</th><th>שניות</th><th>פגיעה</th><th>תשובה</th><th>מקורות</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+</main>
+<script>
+function parseCSV(t){
+  const rows=[];let r=[],c='',q=false;
+  for(let i=0;i<t.length;i++){const ch=t[i];
+    if(q){ if(ch=='"'){ if(t[i+1]=='"'){c+='"';i++} else q=false } else c+=ch }
+    else if(ch=='"') q=true;
+    else if(ch==','||ch==';'&&false){r.push(c);c=''}
+    else if(ch=='\n'){r.push(c);rows.push(r);r=[];c=''}
+    else if(ch!='\r') c+=ch;
+  }
+  if(c!==''||r.length){r.push(c);rows.push(r)}
+  return rows;
+}
+function toItems(text){
+  text=text.replace(/^﻿/,'').trim(); if(!text) return [];
+  const first=text.split('\n')[0].toLowerCase();
+  if(/(^|,)\s*"?(question|שאלה|text)"?\s*(,|$)/.test(first)){
+    const rows=parseCSV(text), h=rows[0].map(x=>x.trim().toLowerCase());
+    const col=(...n)=>h.findIndex(x=>n.includes(x));
+    const iq=col('question','שאלה','text'), ii=col('id','qid'), ie=col('expected_file','expected_files','gold','gold_files','expected file');
+    return rows.slice(1).filter(r=>r[iq]&&r[iq].trim()).map(r=>({question:r[iq].trim(),id:ii>=0?r[ii].trim():'',expected:ie>=0?(r[ie]||'').trim():''}));
+  }
+  return text.split('\n').map(s=>s.trim()).filter(Boolean).map(s=>({question:s}));
+}
+function loadFile(inp){const f=inp.files[0];if(!f)return;const rd=new FileReader();rd.onload=()=>{document.getElementById('q').value=rd.result};rd.readAsText(f,'utf-8')}
+async function post(u,b){await fetch(u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b||{})});refresh()}
+async function send(){
+  const items=toItems(document.getElementById('q').value);
+  if(!items.length){msg('אין שאלות');return}
+  const r=await (await fetch('/api/enqueue',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({items})})).json();
+  msg('נוספו '+r.added+' שאלות. ה-flow יאסוף אותן בדקה הקרובה.');document.getElementById('q').value='';refresh();
+}
+function msg(t){document.getElementById('msg').textContent=t}
+const esc=s=>String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const label={pending:'ממתינה',taken:'נאספה',done:'נענתה',held:'מחכה לשחרור'};
+async function refresh(){
+  const d=await (await fetch('/api/state')).json(), it=d.items;
+  const done=it.filter(x=>x.status=='done');
+  document.getElementById('count').textContent=done.length+'/'+it.length;
+  document.getElementById('prog').style.width=(it.length?100*done.length/it.length:0)+'%';
+  const ans=x=>x.answered_at-(x.taken_at||x.created), wait=x=>(x.taken_at||x.created)-x.created;
+  const secs=done.map(ans), waits=done.map(wait);
+  document.getElementById('avg').textContent=(secs.length?'זמן מענה ממוצע (מנאספה עד נענתה) '+Math.round(secs.reduce((a,b)=>a+b,0)/secs.length)+' שנ׳ · המתנה בתור ממוצעת '+Math.round(waits.reduce((a,b)=>a+b,0)/waits.length)+' שנ׳ · ':'')+'קצב '+d.rate+'/דק׳, תקרה '+d.max_per_hour+'/שעה'+(d.eta_min>0?' · עוד ~'+d.eta_min+' דק׳ עד שחרור הכול':'');
+  document.getElementById('agents').innerHTML=(d.agents||[]).map(a=>`<span style="margin-inline-end:14px">${a.online?'🟢':'⚪'} <b>${esc(a.name)}</b>${a.owner?' ('+esc(a.owner)+')':''}${a.enabled?'':' מושהה'} · בטיפול ${a.inflight}/${a.max_inflight} · היום ${a.answered_today}/${a.daily_quota}${a.avg_sec?' · ~'+a.avg_sec+' שנ׳':''}${a.misses?' · החמיץ '+a.misses:''}</span>`).join('');
+  document.getElementById('rows').innerHTML=it.map(x=>`<tr>
+    <td>${esc(x.test_id||x.id)}</td><td>${esc(x.text)}</td><td class="${x.status}">${label[x.status=="pending"&&!x.released?"held":x.status]}</td>
+    <td title="${x.answered_at?'המתנה בתור: '+Math.round(wait(x))+' שנ׳ · סה&quot;כ: '+Math.round(x.answered_at-x.created)+' שנ׳'+(x.answered_by?' · '+esc(x.answered_by):''):''}">${x.answered_at?Math.round(ans(x)):''}</td>
+    <td>${x.hit===''?'':(x.hit=='1'?'✔':'✘')}</td>
+    <td><div class="ans">${esc(x.answer)}</div></td>
+    <td>${x.urls.map((u,i)=>`<a href="${esc(u)}" target="_blank" rel="noopener">${i+1}</a>`).join(' ')}</td></tr>`).join('');
+}
+refresh();setInterval(refresh,3000);
+</script>
+</body>
+</html>

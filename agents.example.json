@@ -1,0 +1,19 @@
+{
+  "_help": "Copy to agents.json (local, not in git). One entry per Copilot agent (each under a different Microsoft user). The agent's flow reads <relay>/pending.rss?agent=<name> (main: no ?agent). enabled=false pauses an agent. Changes apply without restart.",
+  "agents": [
+    {
+      "name": "main",
+      "owner": "<owner>",
+      "enabled": true,
+      "max_inflight": 10,
+      "daily_quota": 1100
+    },
+    {
+      "name": "agent2",
+      "owner": "<owner>",
+      "enabled": true,
+      "max_inflight": 10,
+      "daily_quota": 1100
+    }
+  ]
+}

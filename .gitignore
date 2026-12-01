@@ -1,0 +1,28 @@
+# secrets - never commit
+.env
+.env.*
+!.env.example
+
+# runtime state (questions, answers, logs, tunnel)
+queue.json
+queue.tmp
+queue_backup_*.json
+relay.log
+tunnel_url.txt
+devtunnel_id.txt
+agents.json
+
+# local backups / scratch
+non_essential/
+*_results.csv
+copilot_results.csv
+
+# python / editors
+__pycache__/
+*.pyc
+.venv/
+.idea/
+.vscode/
+
+# one-time helper
+publish_to_github.bat
