@@ -69,6 +69,10 @@ MAX_INFLIGHT = int(os.environ.get("MAX_INFLIGHT_PER_AGENT", "10"))       # defau
 DAILY_QUOTA = int(os.environ.get("DAILY_QUOTA_PER_AGENT", "1100"))       # default: agent runs per day (Copilot limit ~1,200)
 SICK_AFTER = int(os.environ.get("AGENT_SICK_AFTER_MISSES", "3"))         # missed questions in a row -> agent is "sick"
 PROBE_SEC = float(os.environ.get("AGENT_PROBE_SEC", "300"))              # a sick agent gets one test question this often
+# Conversations: every Telegram chat sticks to ONE agent, and the agent gets the recent turns of that chat.
+SESSION_MINUTES = float(os.environ.get("SESSION_MINUTES", "60"))        # chat idle this long -> new conversation (any agent)
+STICKY_WAIT_SEC = float(os.environ.get("STICKY_WAIT_SEC", "120"))       # wait this long for the chat's own agent, then move
+CONTEXT_TURNS = int(os.environ.get("CONTEXT_TURNS", "3"))                # previous question+answer pairs sent with a question
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 AGENT_KEYS = {k[len("AGENT_KEY_"):].lower(): v for k, v in os.environ.items()
               if k.startswith("AGENT_KEY_") and len(v) >= 12}           # optional own MCP key per agent
@@ -148,17 +152,20 @@ class Queue:
         self.next_release_at = 0.0
         self.release_log = []
         self.agents = {}   # name -> counters (persisted with the queue)
+        self.sessions = {}  # chat_id -> {"agent", "last", "reset_at"}: which agent owns the conversation
         if path.exists():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 self.items, self.counter = data["items"], data["counter"]
                 self.agents = data.get("agents", {})
+                self.sessions = data.get("sessions", {})
             except Exception:
                 pass
 
     def _save(self):
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"items": self.items, "counter": self.counter, "agents": self.agents},
+        tmp.write_text(json.dumps({"items": self.items, "counter": self.counter, "agents": self.agents,
+                                  "sessions": self.sessions},
                                   ensure_ascii=False), encoding="utf-8")
         tmp.replace(self.path)
 
@@ -269,6 +276,49 @@ class Queue:
             self._release()
             return [i for i in self.items if i["status"] == "pending" and i["released"]]
 
+    # ---- conversations (sticky routing)
+    def _session(self, it, now):
+        """The live session of the item's chat, or None (no chat / idle longer than SESSION_MINUTES)."""
+        if it.get("chat_id") is None:
+            return None
+        ss = self.sessions.get(str(it["chat_id"]))
+        if ss and ss.get("agent") and now - ss.get("last", 0) <= SESSION_MINUTES * 60:
+            return ss
+        return None
+
+    def _owner_available(self, name, now):
+        a = self._agent(name)
+        return a["enabled"] and now - a["last_seen"] <= AGENT_ACTIVE_SEC and a["misses"] < SICK_AFTER
+
+    def _eligible(self, it, agent, now):
+        """'own' = this chat's conversation belongs to this agent; 'free' = no owner;
+        'fallback' = owner is offline / paused / failing / too slow, so another agent takes over; None = wait for the owner."""
+        ss = self._session(it, now)
+        if not ss:
+            return "free"
+        if ss["agent"] == agent:
+            return "own"
+        if (not self._owner_available(ss["agent"], now) or ss["agent"] in it.get("missed_by", [])
+                or now - it.get("released_at", it["created"]) > STICKY_WAIT_SEC):
+            return "fallback"
+        return None
+
+    def reset_session(self, chat_id):
+        with self.lock:
+            self.sessions[str(chat_id)] = {"agent": None, "last": 0, "reset_at": time.time()}
+            self._save()
+
+    def context_for(self, it):
+        """Previous turns of the same chat (same conversation) to send with the question."""
+        if CONTEXT_TURNS <= 0 or it.get("chat_id") is None:
+            return []
+        with self.lock:
+            ss = self.sessions.get(str(it["chat_id"]), {})
+            since = max(ss.get("reset_at", 0), it["created"] - SESSION_MINUTES * 60)
+            prev = [i for i in self.items if i.get("chat_id") == it["chat_id"] and i["status"] == "done"
+                    and i["id"] != it["id"] and since <= i["created"] < it["created"]]
+            return prev[-CONTEXT_TURNS:]
+
     def dispatch(self, agent="main"):
         """Questions for /pending.rss?agent=<name>. Every question goes to exactly ONE agent (assigned_to).
         Fair share: the free questions are split evenly between the agents that are online, and no agent
@@ -281,16 +331,25 @@ class Queue:
             self._requeue_stale()
             self._release()
             self._expire_assignments(now)
-            free = [i for i in self.items if i["status"] == "pending" and i["released"] and not i.get("assigned_to")]
+            pool = [i for i in self.items if i["status"] == "pending" and i["released"] and not i.get("assigned_to")]
             cap = self._capacity(agent)
-            if not free or cap <= 0:
+            if not pool or cap <= 0:
                 self._save()
                 return []
+            kind = {i["id"]: self._eligible(i, agent, now) for i in pool}
+            own = sorted([i for i in pool if kind[i["id"]] == "own"], key=lambda i: i["created"])
+            free = [i for i in pool if kind[i["id"]] in ("free", "fallback")]
             online = [n for n in self.agents if now - self.agents[n]["last_seen"] <= AGENT_ACTIVE_SEC and self._capacity(n) > 0]
-            share = -(-len(free) // max(1, len(online)))          # ceil
+            share = -(-len(free) // max(1, len(online)))          # ceil: fair share of the questions nobody owns
             free.sort(key=lambda i: (agent in i.get("missed_by", []), i["created"]))
-            out = free[:min(cap, share)]
+            out = (own + free[:share])[:cap]                      # the agent's own conversations first
             a = self._agent(agent)
+            for i in out:
+                if i.get("chat_id") is not None:                  # this chat's conversation now belongs to this agent
+                    prev = (self.sessions.get(str(i["chat_id"])) or {})
+                    if kind[i["id"]] == "fallback" and prev.get("agent"):
+                        log(f"{i['id']}: chat moved from {prev['agent']} to {agent} (owner unavailable or slow)")
+                    self.sessions[str(i["chat_id"])] = {**prev, "agent": agent, "last": now}
             if a["misses"] >= SICK_AFTER and out:
                 a["last_probe"] = now
                 log(f"Agent {agent} missed {a['misses']} questions in a row - sending it one test question")
@@ -340,6 +399,9 @@ class Queue:
             it["answer"] = answer
             who = it.get("taken_by") or it.get("assigned_to") or "main"
             it["answered_by"] = who
+            if it.get("chat_id") is not None:
+                ss = self.sessions.setdefault(str(it["chat_id"]), {})
+                ss.update(agent=who, last=it["answered_at"])
             a = self._agent(who)
             a["answered_today"] += 1
             a["sum_sec"] += it["answered_at"] - (it.get("taken_at") or it["created"])
@@ -463,7 +525,11 @@ def tg_handle(update):
         tg_send(chat, f"אין לך הרשאה. ה-ID שלך: {uid}")
         return
     if text.startswith("/start"):
-        tg_send(chat, "שלח שאלה ותלפיצ'אט יענה.")
+        tg_send(chat, "שלח שאלה ותלפיצ'אט יענה. /new מתחיל שיחה חדשה.")
+        return
+    if text.startswith("/new"):
+        Q.reset_session(chat)
+        tg_send(chat, "התחלנו שיחה חדשה 🆕")
         return
     Q.add(text, source="telegram", chat_id=chat, msg_id=m.get("message_id"))
     tg_send(chat, "קיבלתי ✅", reply_to=m.get("message_id"))
@@ -508,7 +574,10 @@ def tg_worker():
 
 
 # ---------------------------------------------------------------- MCP (hand-written, stateless JSON)
-INSTRUCTION = ("זו שיחה עצמאית: התעלם מכל שיחה או שאלה קודמת וענה רק על השאלה הזו. חפש קודם בידע של הפורטל וענה רק ממנו. סיים בשמות המסמכים ובקישורי https מלאים. "
+INSTRUCTION_NEW = "זו שיחה עצמאית: התעלם מכל שיחה או שאלה קודמת וענה רק על השאלה הזו. "
+INSTRUCTION_CONT = ("זה המשך של שיחה עם אותו משתמש. ההקשר למעלה נועד רק כדי להבין את השאלה הנוכחית "
+                    "(למשל 'ומה לגבי...', 'ובשנה ב'?'); ענה רק על השאלה הנוכחית ואל תחזור על תשובות קודמות. ")
+INSTRUCTION = ("חפש קודם בידע של הפורטל וענה רק ממנו. סיים בשמות המסמכים ובקישורי https מלאים. "
                "אם לא נמצא מידע, אמור זאת במפורש. אחר כך קרא ל-send_answer עם אותו question_id. "
                "אל תשאל שאלות המשך. "
                "אל תשתמש בתוכן מתיקיות אישיות (תיקייה אישית של צוער או איש סגל, OneDrive אישי, קבצים אישיים) ואל תקשר אליהן; "
@@ -553,7 +622,13 @@ def call_tool(name, args, caller=None):
             return tool_text("NO_PENDING_QUESTIONS")
         sp = system_prompt_for(it)
         head = f"[הנחיות מערכת]\n{sp}\n\n" if sp else ""
-        return tool_text(f"question_id: {it['id']}\n{head}שאלה: {it['text']}\n\n{INSTRUCTION}")
+        prev = Q.context_for(it)
+        ctx = ""
+        if prev:
+            turns = "\n".join(f"שאלה: {p['text']}\nתשובה: {p['answer'][:600]}" for p in prev)
+            ctx = f"[הקשר – השיחה עד עכשיו]\n{turns}\n\n"
+        lead = INSTRUCTION_CONT if prev else INSTRUCTION_NEW
+        return tool_text(f"question_id: {it['id']}\n{head}{ctx}שאלה: {it['text']}\n\n{lead}{INSTRUCTION}")
     if name == "send_answer":
         it = Q.answer(args.get("answer", ""), (args.get("question_id") or "").strip())
         if not it:
@@ -622,7 +697,10 @@ async def pending_rss(request):
 # ---------------------------------------------------------------- protected API + UI
 async def api_enqueue(request):
     body = await request.json()
-    added = [Q.add(x["question"], x.get("id", ""), x.get("expected", "")) for x in body.get("items", []) if x.get("question", "").strip()]
+    # optional "session": questions with the same session are one conversation (like one Telegram chat)
+    added = [Q.add(x["question"], x.get("id", ""), x.get("expected", ""),
+                   chat_id=(f"web:{x['session']}" if x.get("session") else None))
+             for x in body.get("items", []) if x.get("question", "").strip()]
     return JSONResponse({"added": len(added)})
 
 

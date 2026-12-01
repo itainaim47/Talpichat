@@ -14,6 +14,9 @@ agents.json
 
 # local backups / scratch
 non_essential/
+*_backup_*.py
+*_backup_*.html
+*_backup_*.md
 *_results.csv
 copilot_results.csv
 
